@@ -1,0 +1,30 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+
+# Local databases and generated data
+*.db
+*.sqlite
+*.sqlite3
+
+generated/invoices/
+generated/reports/
+generated/**/tmp/
+logs/*.log
+logs/*.txt
+
+# Editor and OS clutter
+.vscode/
+.idea/
+.codegraphy/*
+__MACOSX/
+graphify-out/

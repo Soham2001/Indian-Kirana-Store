@@ -1,0 +1,197 @@
+"""Telegram bot entrypoint. This is the entire "UI" -- there is no other
+surface. Each incoming message becomes one agent.run() call; the model
+decides what tools to call, we execute them against the DB, and whatever it
+generates (an invoice PDF, a sales deck) gets sent back as a document.
+"""
+import asyncio
+import logging
+import re
+from pathlib import Path
+
+from pydantic_ai.exceptions import ModelHTTPError
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+from agent import store_agent
+from agent_deps import AgentDeps
+from config import BASE_DIR, TELEGRAM_BOT_TOKEN
+from db.database import Base, engine, session_scope
+from prompts.system_prompt import build_system_prompt
+from services.idempotency import claim_update
+
+# Back off and retry on a 429 before surfacing it -- one message can cost
+# several model round-trips, so free-tier quotas are easy to brush.
+RATE_LIMIT_BACKOFFS = [5, 15, 30]
+
+# Some models write a tool call out as literal text (varying malformed shapes)
+# instead of actually invoking it, so nothing runs. Matched loosely.
+FAKE_TOOL_CALL_RE = re.compile(r"<function[=_]\w+", re.IGNORECASE)
+MAX_FAKE_CALL_RETRIES = 2
+
+
+def _strip_fake_tool_call(output: str) -> str:
+    """Keep whatever precedes the fake call, drop the garbage from there on."""
+    return output.split("<function", 1)[0].strip()
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("supermarket-agent")
+
+# Silence per-HTTP-request INFO spam (httpx logs every long-poll getUpdates and
+# leaks the token in each URL). Real failures still surface at WARNING+.
+for _noisy in ("httpx", "httpcore", "telegram.ext.Updater", "telegram.ext.Application"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+# Plain human-readable transcript of every message and reply, separate from the
+# operational log above.
+LOG_DIR = BASE_DIR / "logs"
+LOG_DIR.mkdir(exist_ok=True)
+conversation_logger = logging.getLogger("conversation")
+conversation_logger.setLevel(logging.INFO)
+_conv_handler = logging.FileHandler(LOG_DIR / "conversations.log", encoding="utf-8")
+_conv_handler.setFormatter(logging.Formatter("%(asctime)s [chat %(chat_id)s] %(role)s: %(message)s"))
+conversation_logger.addHandler(_conv_handler)
+conversation_logger.propagate = False  # don't also dump these onto the console handler above
+
+
+def _log_turn(chat_id: int, role: str, message: str) -> None:
+    conversation_logger.info(message, extra={"chat_id": chat_id, "role": role})
+
+# Short-range conversation continuity only -- all durable state is in the DB,
+# so this can be bounded. Stored per-turn (not a flat list) and trimmed to the
+# last few turns to cap the token cost of resending history each request;
+# dropping whole turns avoids leaving a tool_use without its tool_result.
+MAX_HISTORY_TURNS = 3
+CHAT_HISTORIES: dict[int, list[list]] = {}
+
+
+def _flatten_history(chat_id: int) -> list:
+    turns = CHAT_HISTORIES.get(chat_id, [])
+    return [msg for turn in turns[-MAX_HISTORY_TURNS:] for msg in turn]
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.effective_message.reply_text(
+        "Kirana Ops Agent online. Tell me what you need in plain English -- "
+        "receive stock, cut a bill, check stock, khata, or ask for a report."
+    )
+
+
+async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    CHAT_HISTORIES.pop(update.effective_chat.id, None)
+    await update.effective_message.reply_text(
+        "Started a fresh conversation. Standing preferences (payment default, "
+        "preferred brands, shop details) still apply."
+    )
+
+
+async def _run_agent_with_retry(text: str, chat_id: int, history: list):
+    """One agent turn in its own transaction. Retries on a 429 (with backoff)
+    and, separately, on a fake-tool-call reply (no backoff -- it's
+    nondeterministic and usually self-corrects); if that persists the garbage
+    is stripped and replaced with a plain apology. A failed attempt commits
+    nothing, so retrying from scratch is safe.
+    """
+    backoffs = [0, *RATE_LIMIT_BACKOFFS]
+    for attempt, backoff in enumerate(backoffs):
+        if backoff:
+            logger.info(
+                "Rate-limited by the model provider; retrying in %ss (attempt %s/%s)",
+                backoff, attempt, len(backoffs) - 1,
+            )
+            await asyncio.sleep(backoff)
+        try:
+            for fake_call_attempt in range(MAX_FAKE_CALL_RETRIES + 1):
+                with session_scope() as session:
+                    instructions = build_system_prompt(session)
+                    deps = AgentDeps(session=session, chat_id=str(chat_id))
+                    result = await store_agent.run(
+                        text, deps=deps, instructions=instructions, message_history=history
+                    )
+                    output = result.output
+                    if not FAKE_TOOL_CALL_RE.search(output):
+                        # Session commits on the `with` block's normal exit.
+                        return output, list(deps.pending_files), result.new_messages()
+                    logger.info(
+                        "Model wrote a tool call out as text instead of calling it "
+                        "(attempt %s/%s); retrying",
+                        fake_call_attempt + 1, MAX_FAKE_CALL_RETRIES,
+                    )
+
+            cleaned = _strip_fake_tool_call(output)
+            fallback = "Something didn't go through cleanly there -- please try again."
+            output = f"{cleaned}\n\n{fallback}" if cleaned else fallback
+            return output, list(deps.pending_files), result.new_messages()
+        except ModelHTTPError as e:
+            if e.status_code == 429 and attempt < len(RATE_LIMIT_BACKOFFS):
+                continue
+            raise
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Read effective_message (the filter matched on it, not update.message).
+    message = update.effective_message
+    if message is None or not message.text:
+        return
+
+    chat_id = update.effective_chat.id
+    text = message.text
+
+    # Telegram redelivers un-acked updates -- claim the update_id first so a
+    # duplicate delivery is a silent no-op.
+    with session_scope() as dedup_session:
+        if not claim_update(dedup_session, update.update_id):
+            logger.info("Skipping duplicate update_id=%s", update.update_id)
+            return
+
+    _log_turn(chat_id, "USER", text)
+
+    try:
+        history = _flatten_history(chat_id)
+        reply_text, files_to_send, new_turn = await _run_agent_with_retry(text, chat_id, history)
+        CHAT_HISTORIES.setdefault(chat_id, []).append(new_turn)
+        del CHAT_HISTORIES[chat_id][:-MAX_HISTORY_TURNS]
+
+        if reply_text:
+            await message.reply_text(reply_text)
+        for path in files_to_send:
+            await message.reply_document(document=path, filename=path.name)
+
+        log_line = reply_text or ""
+        if files_to_send:
+            log_line += (" " if log_line else "") + " ".join(f"[sent {p.name}]" for p in files_to_send)
+        _log_turn(chat_id, "BOT", log_line)
+
+    except ModelHTTPError as e:
+        logger.exception("Model provider error for chat_id=%s", chat_id)
+        if e.status_code == 429:
+            error_reply = "Still getting rate-limited after a few retries -- please try again in a minute."
+        else:
+            error_reply = "Something went wrong on my end and nothing was changed. Please try again."
+        await message.reply_text(error_reply)
+        _log_turn(chat_id, "BOT", f"[error] {error_reply}")
+
+    except Exception:
+        logger.exception("Failed to handle message for chat_id=%s", chat_id)
+        error_reply = "Something went wrong on my end and nothing was changed. Please try again."
+        await message.reply_text(error_reply)
+        _log_turn(chat_id, "BOT", f"[error] {error_reply}")
+
+
+def main() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        raise SystemExit("TELEGRAM_BOT_TOKEN is not set -- copy .env.example to .env and fill it in.")
+
+    # Creates missing tables, leaves existing data untouched (no migrations).
+    Base.metadata.create_all(engine)
+
+    application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("new", new_chat))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+
+    logger.info("Starting bot...")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()

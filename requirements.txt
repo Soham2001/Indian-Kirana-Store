@@ -1,0 +1,8 @@
+python-telegram-bot==21.4
+pydantic-ai[groq,google]>=2.14
+huggingface_hub>=1.0
+SQLAlchemy==2.0.35
+reportlab==4.2.5
+python-pptx==1.0.2
+matplotlib==3.9.2
+python-dotenv>=1.0
