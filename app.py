@@ -5,11 +5,13 @@ generates (an invoice PDF, a sales deck) gets sent back as a document.
 """
 import asyncio
 import logging
+import os
 import re
 from pathlib import Path
 
 from pydantic_ai.exceptions import ModelHTTPError
 from telegram import Update
+from telegram.error import Conflict
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from agent import store_agent
@@ -177,6 +179,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         _log_turn(chat_id, "BOT", f"[error] {error_reply}")
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Telegram hands a `Conflict` to every instance when a second consumer
+    calls getUpdates on the same token. python-telegram-bot does not recover
+    from it: the polling loop stops for good while the process stays alive, so
+    the bot goes silently deaf and no supervisor notices -- the process is
+    still there, nothing crashed, nothing to restart.
+
+    Exiting turns that silent failure into a loud one. Whatever is supervising
+    (a Fly machine restart policy, or run_bot.cmd's loop when self-hosted)
+    brings up a single clean instance that re-establishes polling. os._exit is
+    deliberate over sys.exit: this runs inside the asyncio event loop, where a
+    SystemExit would just be swallowed as a task exception.
+    """
+    if isinstance(context.error, Conflict):
+        logger.error(
+            "Another getUpdates consumer took over this token -- exiting so the "
+            "supervisor restarts a single clean instance."
+        )
+        os._exit(1)
+    logger.exception("Unhandled error while processing an update", exc_info=context.error)
+
+
 def main() -> None:
     if not TELEGRAM_BOT_TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set -- copy .env.example to .env and fill it in.")
@@ -188,6 +212,7 @@ def main() -> None:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("new", new_chat))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.add_error_handler(on_error)
 
     logger.info("Starting bot...")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
