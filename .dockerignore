@@ -19,6 +19,9 @@ logs/*.txt
 generated/invoices/*
 generated/reports/*
 *.md
+# Demo recordings live beside the code but must never reach the builder -- a
+# single mp4 was 190 MB of build context, re-uploaded on every deploy.
+*.mp4
 __MACOSX/
 .pytest_cache/
 .mypy_cache/
