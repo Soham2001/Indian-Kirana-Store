@@ -1,4 +1,6 @@
 """Stock-in and stock-query tools."""
+from decimal import Decimal
+
 from pydantic_ai import ModelRetry, RunContext
 
 from agent_deps import AgentDeps
@@ -24,7 +26,11 @@ def receive_stock(
     if qty <= 0:
         raise ModelRetry("qty must be positive.")
 
-    increment_stock(ctx.deps.session, product.id, qty)
+    # str() first: Decimal(2.5) carries float's binary-representation noise,
+    # Decimal(str(2.5)) doesn't. Same conversion billing_engine does at its own
+    # float boundary -- stock_qty is Numeric, so handing it a raw float makes
+    # SQLAlchemy evaluate Decimal + float and raise TypeError.
+    increment_stock(ctx.deps.session, product.id, Decimal(str(qty)))
     if cost_price is not None:
         product.cost_price_paise = paise_from_rupees(cost_price)
     if selling_price is not None:
