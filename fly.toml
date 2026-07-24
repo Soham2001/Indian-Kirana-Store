@@ -9,7 +9,11 @@
 # `fly launch` will replace the app name below with a unique one; keep the rest.
 
 app = "indian-kirana-store"
-primary_region = "bom"   # Mumbai -- closest region to an India-based store
+# Singapore, not Mumbai (bom): Fly had no volume capacity left in bom at setup
+# time. A machine must live in the same region as its volume, so this has to
+# match wherever `fly volumes create` actually succeeded. The extra latency is
+# irrelevant here -- every turn is dominated by the model API call, not geography.
+primary_region = "sin"
 
 [build]
 
