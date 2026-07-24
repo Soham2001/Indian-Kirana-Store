@@ -12,9 +12,11 @@ __pycache__/
 Thumbs.db
 
 # Local databases and generated data
-*.db
+# *.db
 *.sqlite
 *.sqlite3
+data/store.db-shm
+data/store.db-wal
 
 generated/invoices/
 generated/reports/

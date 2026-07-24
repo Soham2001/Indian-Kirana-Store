@@ -1,0 +1,32 @@
+# Fly.io config for the long-polling Telegram bot.
+#
+# This is a WORKER, not a web server: it opens outbound long-poll requests to
+# Telegram and has no inbound HTTP, so there is deliberately no [http_service]
+# and no exposed ports. Keep it at exactly ONE machine -- Telegram allows only
+# one getUpdates consumer per bot token, so a second instance would 409-conflict
+# and break polling (and each machine gets its own volume, so data would split).
+#
+# `fly launch` will replace the app name below with a unique one; keep the rest.
+
+app = "indian-kirana-store"
+primary_region = "bom"   # Mumbai -- closest region to an India-based store
+
+[build]
+
+# Non-secret config. API keys/token are NOT here -- set them with `fly secrets`
+# (see the deploy steps). DATABASE_URL points at the mounted volume so the
+# SQLite file (bills, khata, stock, preferences) survives restarts.
+[env]
+  DATABASE_URL = "sqlite:////data/store.db"
+  AGENT_MODEL = "google:gemini-3.5-flash"
+  AGENT_FALLBACK_MODELS = "google:gemini-3.6-flash,google:gemini-3-flash-preview,groq:llama-3.3-70b-versatile,groq:llama-3.1-8b-instant,google:gemma-4-31b-it"
+
+# Persistent disk for the SQLite DB. `source` must match the volume you create
+# with `fly volumes create kirana_data`.
+[[mounts]]
+  source = "kirana_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"   # headroom for matplotlib/pptx deck generation; bump to 1gb if OOM

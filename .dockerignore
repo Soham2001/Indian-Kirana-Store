@@ -1,0 +1,27 @@
+# Keep the build context small and never bake local state or secrets into the
+# image. The DB comes from the Fly volume; secrets come from `fly secrets`.
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.sqlite*
+logs/*.log
+logs/*.txt
+generated/invoices/*
+generated/reports/*
+*.md
+__MACOSX/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/
