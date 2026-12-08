@@ -49,12 +49,12 @@ OWNER_USER_IDS = _parse_owner_user_ids(os.getenv("OWNER_USER_IDS", ""))
 # this env var (openai/groq/google/openrouter/huggingface/cerebras supported;
 # HuggingFace needs the extra plumbing in agent.py's _resolve_model). See
 # .env.example for the per-provider model list and required keys.
-AGENT_MODEL = os.getenv("AGENT_MODEL", "groq:llama-3.3-70b-versatile")
+AGENT_MODEL = os.getenv("AGENT_MODEL", "google:gemini-3-flash-preview")
 
 if ":" not in AGENT_MODEL:
     raise SystemExit(
         f"AGENT_MODEL={AGENT_MODEL!r} is missing its provider prefix. It must be "
-        "\"<provider>:<model>\", e.g. \"groq:llama-3.3-70b-versatile\" or "
+        "\"<provider>:<model>\", e.g. \"groq:openai/gpt-oss-20b\" or "
         "\"google:gemini-3.5-flash\" -- see .env.example for more."
     )
 
