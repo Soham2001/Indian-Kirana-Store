@@ -15,6 +15,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.huggingface import HuggingFaceModel
 from pydantic_ai.providers.huggingface import HuggingFaceProvider
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import Tool
 
 from agent_deps import AgentDeps
@@ -159,6 +160,20 @@ def _build_model(primary: str, fallbacks: list[str]):
     return FallbackModel(*chain)
 
 
+# Per-request deadline. Without one, FallbackModel is useless against a
+# provider that is merely SLOW rather than broken: it only advances on an
+# error, so a model taking 70s to answer successfully is still a success and
+# the chain never moves. That is exactly what a drained Gemini free-tier
+# bucket does -- it throttles instead of refusing, and one Telegram message
+# costs several model round-trips, so the owner waits minutes.
+#
+# With a deadline, a stalled request becomes a ModelHTTPError (504
+# DEADLINE_EXCEEDED), which IS a ModelAPIError, so FallbackModel advances to
+# the next entry. Keep this >= 10s: Google rejects anything shorter outright
+# with 400 "Manually set deadline 5s is too short. Minimum allowed deadline
+# is 10s.", which would break every request instead of capping it.
+REQUEST_TIMEOUT_SECONDS = 20
+
 # sequential=True: tool calls in a turn share one non-thread-safe sqlite3
 # connection, and each add_item needs the previous one's totals to be current.
 store_agent = Agent(
@@ -166,4 +181,5 @@ store_agent = Agent(
     deps_type=AgentDeps,
     tools=[Tool(_log_calls(fn), sequential=True) for fn in ALL_TOOLS],
     retries=4,
+    model_settings=ModelSettings(timeout=REQUEST_TIMEOUT_SECONDS),
 )
