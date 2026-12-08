@@ -20,6 +20,15 @@ primary_region = "sin"
 # Non-secret config. API keys/token are NOT here -- set them with `fly secrets`
 # (see DEPLOY.md). DATABASE_URL points at the mounted volume so the SQLite file
 # (bills, khata, stock, preferences) survives restarts and redeploys.
+#
+# OWNER_USER_IDS is REQUIRED and is deliberately not listed below: app.py
+# refuses to start without it, and it names a real person, so it belongs with
+# the secrets rather than in a committed file.
+#
+#   fly secrets set OWNER_USER_IDS=123456789        # comma-separate for more
+#
+# Without it the machine crash-loops on boot with "OWNER_USER_IDS is not set"
+# in `fly logs` -- that is the fail-closed behaviour working, not a bug.
 [env]
   DATABASE_URL = "sqlite:////data/store.db"
   AGENT_MODEL = "google:gemini-3.5-flash"
