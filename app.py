@@ -9,7 +9,7 @@ import os
 import re
 from pathlib import Path
 
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelHTTPError
 from telegram import Update
 from telegram.error import Conflict
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -24,6 +24,22 @@ from services.idempotency import claim_update
 # Back off and retry on a 429 before surfacing it -- one message can cost
 # several model round-trips, so free-tier quotas are easy to brush.
 RATE_LIMIT_BACKOFFS = [5, 15, 30]
+
+# A provider failure arrives in one of two shapes. A single model raises
+# ModelHTTPError directly; a FallbackModel (any AGENT_FALLBACK_MODELS chain)
+# instead raises FallbackExceptionGroup once every entry has failed, with the
+# real errors as sub-exceptions. Both are caught together everywhere below --
+# matching only ModelHTTPError meant that with a fallback chain configured a
+# rate-limited run never hit the backoff and the owner was told "something
+# went wrong" instead of that we were being throttled.
+MODEL_FAILURES = (ModelHTTPError, FallbackExceptionGroup)
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    """True if this failure was (or contains) a provider 429."""
+    if isinstance(exc, ModelHTTPError):
+        return exc.status_code == 429
+    return any(_is_rate_limited(sub) for sub in getattr(exc, "exceptions", ()))
 
 # Some models write a tool call out as literal text (varying malformed shapes)
 # instead of actually invoking it, so nothing runs. Matched loosely.
@@ -162,8 +178,8 @@ async def _run_agent_with_retry(text: str, chat_id: int, history: list):
             await asyncio.sleep(backoff)
         try:
             return await _run_one_turn(text, chat_id, history)
-        except ModelHTTPError as e:
-            if e.status_code == 429 and attempt < len(RATE_LIMIT_BACKOFFS):
+        except MODEL_FAILURES as e:
+            if _is_rate_limited(e) and attempt < len(RATE_LIMIT_BACKOFFS):
                 continue
             raise
 
@@ -204,9 +220,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             log_line += (" " if log_line else "") + " ".join(f"[sent {p.name}]" for p in files_to_send)
         _log_turn(chat_id, "BOT", log_line)
 
-    except ModelHTTPError as e:
+    except MODEL_FAILURES as e:
         logger.exception("Model provider error for chat_id=%s", chat_id)
-        if e.status_code == 429:
+        if _is_rate_limited(e):
             error_reply = "Still getting rate-limited after a few retries -- please try again in a minute."
         else:
             error_reply = "Something went wrong on my end and nothing was changed. Please try again."

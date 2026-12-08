@@ -25,11 +25,14 @@ decides what to call and in what order.
 # Harness: PydanticAI, and why
 
 - **Provider-agnostic by one env var.** `AGENT_MODEL=openai:gpt-4o`,
-  `google:gemini-2.5-flash`, or `groq:llama-3.3-70b-versatile` — no code
+  `google:gemini-3-flash-preview`, or `groq:openai/gpt-oss-20b` — no code
   changes. `AGENT_FALLBACK_MODELS` adds a comma-separated chain (via
   pydantic-ai's `FallbackModel`) that auto-advances to the next provider on
   a rate-limit / quota / payment error, so a single provider's free-tier cap
-  can't take the bot down.
+  can't take the bot down. The chain advances on an **error, never on
+  slowness** — a drained free-tier bucket often throttles rather than
+  refusing, so `agent.py`'s `REQUEST_TIMEOUT_SECONDS` caps each request and
+  turns a stall into the error that triggers failover.
 - **Tools are plain typed Python functions**, not a DSL. Business logic
   (oversell guard, GST math, idempotent finalize) lives in `services/`;
   `tools/*.py` are thin wrappers, so there's no temptation to encode rules
