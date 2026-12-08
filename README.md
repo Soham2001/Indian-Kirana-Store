@@ -122,6 +122,7 @@ Backed by `services/`, which is where every rule actually lives:
 | **Idempotency (2 layers)** | Transport: `idempotency.claim_update` records each Telegram `update_id` before any real work starts. Business: `finalize_bill`'s status flip (`WHERE status='draft'`) means calling it twice just returns the already-finalized bill, never double-decrements. |
 | **Concurrency** | SQLite in WAL mode with a `busy_timeout`; inside `finalize_bill`, the status flip + all stock decrements run in one `SAVEPOINT`, so a mid-bill oversell unwinds everything cleanly. Every tool is `sequential=True` since several tool calls in one turn share a single non-thread-safe sqlite3 connection. |
 | **Guardrails** | Below-cost pricing, oversell, and settling a nonexistent khata all raise `ModelRetry` from `services/`, not a prompt instruction — the model can explain the refusal but can't talk past it. |
+| **Access control** | `OWNER_USER_IDS` is an allowlist of Telegram **user** IDs (stable, unlike usernames; not chat IDs, which can be a group). It's a `filters.User(...) & filters.ChatType.PRIVATE` filter on every handler, so an unguarded handler added later can't become a way in, and the bot refuses to start if the variable is unset — a config slip is never the permissive case. Strangers get no reply (that would confirm the bot is live); the attempt is logged with its user ID. |
 | **Real artifacts** | `tools/invoice.py` builds a genuine tax invoice (ReportLab, per-item HSN/CGST/SGST). `tools/analytics.py` builds a PPTX (python-pptx + matplotlib) with real charts — top products, payment split, GST by slab, stock health. |
 | **Memory across sessions** | `Preference` is a singleton row; `instructions` is rebuilt from it every turn, so `/new` clears conversation history in `app.py` but never touches the DB — preferences survive it and a restart. |
 
@@ -143,7 +144,7 @@ loose kg/g sales are exact.
 ```bash
 python -m venv .venv && source .venv/bin/activate   # or .venv\Scripts\activate on Windows
 pip install -r requirements.txt
-cp .env.example .env    # fill in TELEGRAM_BOT_TOKEN and one model API key
+cp .env.example .env    # fill in TELEGRAM_BOT_TOKEN, OWNER_USER_IDS, one model API key
 python seed.py           # creates tables + a starter catalogue of real SKUs
 python app.py            # also creates any missing tables on startup
 ```

@@ -5,16 +5,18 @@ generates (an invoice PDF, a sales deck) gets sent back as a document.
 """
 import asyncio
 import logging
+import os
 import re
 from pathlib import Path
 
 from pydantic_ai.exceptions import ModelHTTPError
 from telegram import Update
+from telegram.error import Conflict
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from agent import store_agent
 from agent_deps import AgentDeps
-from config import BASE_DIR, TELEGRAM_BOT_TOKEN
+from config import BASE_DIR, OWNER_USER_IDS, TELEGRAM_BOT_TOKEN
 from db.database import Base, engine, session_scope
 from prompts.system_prompt import build_system_prompt
 from services.idempotency import claim_update
@@ -29,9 +31,32 @@ FAKE_TOOL_CALL_RE = re.compile(r"<function[=_]\w+", re.IGNORECASE)
 MAX_FAKE_CALL_RETRIES = 2
 
 
+class _FakeToolCallInText(Exception):
+    """Raised *inside* the agent's transaction when the model wrote a tool call
+    out as text, so that session_scope rolls that attempt back.
+
+    Rolling back is the whole point. By the time a fake call shows up in the
+    final output, the model may already have executed real tool calls in the
+    same turn. Committing those and then re-running the same message from
+    scratch applies them twice -- a stock-in counted double, two finalized
+    bills for one order, two khata credits on a credit sale, with the owner
+    seeing a single confirmation. The retry is only safe if the attempt it
+    replaces left nothing behind.
+    """
+
+    def __init__(self, output: str):
+        self.output = output
+        super().__init__("model wrote a tool call out as text")
+
+
 def _strip_fake_tool_call(output: str) -> str:
-    """Keep whatever precedes the fake call, drop the garbage from there on."""
-    return output.split("<function", 1)[0].strip()
+    """Keep whatever precedes the fake call, drop the garbage from there on.
+
+    Splits on the same case-insensitive pattern that detected it: a literal
+    lowercase "<function" would match "<FUNCTION=..." in the regex above but
+    fail to strip it, leaving the raw garbage in the owner's reply.
+    """
+    return FAKE_TOOL_CALL_RE.split(output, maxsplit=1)[0].strip()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("supermarket-agent")
@@ -84,12 +109,48 @@ async def new_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def _run_one_turn(text: str, chat_id: int, history: list):
+    """One agent turn, retried on a fake-tool-call reply (no backoff -- it's
+    nondeterministic and usually self-corrects).
+
+    Each attempt is its own transaction. A clean reply commits it; a fake tool
+    call raises _FakeToolCallInText, which rolls it back, so the retry cannot
+    double-apply whatever the previous attempt wrote.
+    """
+    last_output = ""
+    for fake_call_attempt in range(MAX_FAKE_CALL_RETRIES + 1):
+        try:
+            with session_scope() as session:
+                instructions = build_system_prompt(session)
+                deps = AgentDeps(session=session, chat_id=str(chat_id))
+                result = await store_agent.run(
+                    text, deps=deps, instructions=instructions, message_history=history
+                )
+                if FAKE_TOOL_CALL_RE.search(result.output):
+                    raise _FakeToolCallInText(result.output)
+                # Session commits on the `with` block's normal exit.
+                return result.output, list(deps.pending_files), result.new_messages()
+        except _FakeToolCallInText as fake:
+            last_output = fake.output
+            logger.info(
+                "Model wrote a tool call out as text instead of calling it "
+                "(attempt %s/%s); rolled that attempt back, retrying",
+                fake_call_attempt + 1, MAX_FAKE_CALL_RETRIES + 1,
+            )
+
+    # Every attempt was rolled back, so nothing was written and the apology can
+    # say so truthfully. Deliberately no pending_files: an invoice or deck
+    # generated during a rolled-back attempt describes rows that no longer
+    # exist. Deliberately no history either -- banking the garbage turn would
+    # only prime the model to repeat it on the next message.
+    cleaned = _strip_fake_tool_call(last_output)
+    fallback = "Something didn't go through cleanly there -- nothing was changed. Please try again."
+    return (f"{cleaned}\n\n{fallback}" if cleaned else fallback), [], []
+
+
 async def _run_agent_with_retry(text: str, chat_id: int, history: list):
-    """One agent turn in its own transaction. Retries on a 429 (with backoff)
-    and, separately, on a fake-tool-call reply (no backoff -- it's
-    nondeterministic and usually self-corrects); if that persists the garbage
-    is stripped and replaced with a plain apology. A failed attempt commits
-    nothing, so retrying from scratch is safe.
+    """_run_one_turn plus a 429 backoff. A failed attempt commits nothing, so
+    retrying from scratch is safe.
     """
     backoffs = [0, *RATE_LIMIT_BACKOFFS]
     for attempt, backoff in enumerate(backoffs):
@@ -100,27 +161,7 @@ async def _run_agent_with_retry(text: str, chat_id: int, history: list):
             )
             await asyncio.sleep(backoff)
         try:
-            for fake_call_attempt in range(MAX_FAKE_CALL_RETRIES + 1):
-                with session_scope() as session:
-                    instructions = build_system_prompt(session)
-                    deps = AgentDeps(session=session, chat_id=str(chat_id))
-                    result = await store_agent.run(
-                        text, deps=deps, instructions=instructions, message_history=history
-                    )
-                    output = result.output
-                    if not FAKE_TOOL_CALL_RE.search(output):
-                        # Session commits on the `with` block's normal exit.
-                        return output, list(deps.pending_files), result.new_messages()
-                    logger.info(
-                        "Model wrote a tool call out as text instead of calling it "
-                        "(attempt %s/%s); retrying",
-                        fake_call_attempt + 1, MAX_FAKE_CALL_RETRIES,
-                    )
-
-            cleaned = _strip_fake_tool_call(output)
-            fallback = "Something didn't go through cleanly there -- please try again."
-            output = f"{cleaned}\n\n{fallback}" if cleaned else fallback
-            return output, list(deps.pending_files), result.new_messages()
+            return await _run_one_turn(text, chat_id, history)
         except ModelHTTPError as e:
             if e.status_code == 429 and attempt < len(RATE_LIMIT_BACKOFFS):
                 continue
@@ -148,8 +189,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         history = _flatten_history(chat_id)
         reply_text, files_to_send, new_turn = await _run_agent_with_retry(text, chat_id, history)
-        CHAT_HISTORIES.setdefault(chat_id, []).append(new_turn)
-        del CHAT_HISTORIES[chat_id][:-MAX_HISTORY_TURNS]
+        # Empty when every attempt was rolled back -- don't bank a dead turn.
+        if new_turn:
+            CHAT_HISTORIES.setdefault(chat_id, []).append(new_turn)
+            del CHAT_HISTORIES[chat_id][:-MAX_HISTORY_TURNS]
 
         if reply_text:
             await message.reply_text(reply_text)
@@ -177,17 +220,89 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         _log_turn(chat_id, "BOT", f"[error] {error_reply}")
 
 
+async def log_rejected(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Anything that failed the owner filter lands here (handler group 1).
+
+    Strangers get no reply on purpose: answering confirms the bot is live and
+    worth probing. The attempt is logged instead -- the user_id is exactly what
+    goes into OWNER_USER_IDS, so this doubles as how the owner finds their own
+    ID the first time (start with a placeholder, message the bot, read the log).
+
+    Only identifiers are logged, never the message text: logs/bot.log is not
+    the place for a stranger's content.
+    """
+    user = update.effective_user
+    chat = update.effective_chat
+    logger.warning(
+        "Ignoring update from non-owner: user_id=%s username=%s chat_id=%s chat_type=%s. "
+        "Add that user_id to OWNER_USER_IDS if it should be allowed.",
+        getattr(user, "id", None),
+        getattr(user, "username", None),
+        getattr(chat, "id", None),
+        getattr(chat, "type", None),
+    )
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Telegram hands a `Conflict` to every instance when a second consumer
+    calls getUpdates on the same token. python-telegram-bot does not recover
+    from it: the polling loop stops for good while the process stays alive, so
+    the bot goes silently deaf and no supervisor notices -- the process is
+    still there, nothing crashed, nothing to restart.
+
+    Exiting turns that silent failure into a loud one. Whatever is supervising
+    (a Fly machine restart policy, or run_bot.cmd's loop when self-hosted)
+    brings up a single clean instance that re-establishes polling. os._exit is
+    deliberate over sys.exit: this runs inside the asyncio event loop, where a
+    SystemExit would just be swallowed as a task exception.
+    """
+    if isinstance(context.error, Conflict):
+        logger.error(
+            "Another getUpdates consumer took over this token -- exiting so the "
+            "supervisor restarts a single clean instance."
+        )
+        os._exit(1)
+    logger.exception("Unhandled error while processing an update", exc_info=context.error)
+
+
 def main() -> None:
     if not TELEGRAM_BOT_TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN is not set -- copy .env.example to .env and fill it in.")
 
+    # Fail closed. An unset allowlist would otherwise mean "anyone who finds
+    # the bot can reprice stock, cut bills and read the khata", so refuse to
+    # start instead -- a config slip must never be the permissive case.
+    if not OWNER_USER_IDS:
+        raise SystemExit(
+            "OWNER_USER_IDS is not set -- refusing to start rather than accept commands "
+            "from anyone who finds this bot. Set it to your numeric Telegram user ID, "
+            "comma-separated for more than one: OWNER_USER_IDS=123456789\n"
+            "Don't know yours? Set OWNER_USER_IDS=0, start the bot, send it any message, "
+            "and read the 'Ignoring update from non-owner: user_id=...' line in logs/bot.log."
+        )
+
     # Creates missing tables, leaves existing data untouched (no migrations).
     Base.metadata.create_all(engine)
 
+    # The allowlist is enforced as a filter on every handler, not as a check
+    # inside the callbacks, so an unguarded handler added later cannot quietly
+    # become a way in. ChatType.PRIVATE on top of it means even the owner's own
+    # messages in a group are ignored -- the till never runs where others can
+    # see it, and a group's other members can't reply into an owner's turn.
+    owner_only = filters.User(user_id=list(OWNER_USER_IDS)) & filters.ChatType.PRIVATE
+
     application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("new", new_chat))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.add_handler(CommandHandler("start", start, filters=owner_only))
+    application.add_handler(CommandHandler("new", new_chat, filters=owner_only))
+    application.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND & owner_only, handle_message)
+    )
+    # Group 1 runs after group 0, and only matches what group 0 refused, so an
+    # owner's message never reaches it.
+    application.add_handler(MessageHandler(~owner_only, log_rejected), group=1)
+    application.add_error_handler(on_error)
+
+    logger.info("Owner allowlist active for %s user id(s), private chats only.", len(OWNER_USER_IDS))
 
     logger.info("Starting bot...")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
